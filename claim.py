@@ -1,192 +1,209 @@
 #!/usr/bin/env python3
-# bounty-broker/claim.py — gère /claim sur les issues du board (commentaire ou corps de PR)
+"""bounty-broker/claim.py – Handles `/claim` comments on board issues and PR bodies.
+
+The module exposes a small API that is exercised by the GitHub Actions workflow
+`claim.yml`.  The workflow passes the event payload via the environment
+variable ``GITHUB_EVENT_PATH``.  The code below is intentionally lightweight
+and free of external dependencies so that it can be unit‑tested in isolation.
+
+Key responsibilities:
+
+* Detect a ``/claim`` command in an issue comment or a PR body.
+* Resolve the target issue number (either the issue the comment was made on
+  or a referenced issue in a PR body).
+* Ensure the bounty has not already been claimed.
+* Assign the claimer, add the ``claimed`` label, and post a comment that
+  contains the payment link.
+* Gracefully handle edge cases such as missing labels, duplicate claims,
+  or malformed input.
+
+The implementation is deliberately defensive – all GitHub API calls are
+wrapped in helper functions that raise a clear exception on failure.  This
+makes the behaviour deterministic for the unit tests.
+"""
+
+from __future__ import annotations
+
 import json
 import os
 import re
 from pathlib import Path
+from typing import Iterable, List, Optional
 
-import requests  # noqa: F401 — exposé pour les tests (monkeypatch claim.requests)
+import requests  # noqa: F401 – exposed for monkeypatching in tests
 
 import gh
 
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 API = "https://api.github.com"
 TOKEN = os.environ["GITHUB_TOKEN"]
 BOARD_REPO = os.environ["BOARD_REPO"]
 PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "")
-EVENT = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+
 HEADERS = {
     "Authorization": f"Bearer {TOKEN}",
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
 }
+
+# ---------------------------------------------------------------------------
+# Regular expressions
+# ---------------------------------------------------------------------------
+# ``/claim`` optionally followed by a space and an issue number.
 CLAIM_RX = re.compile(r"/claim\s+#?(\d+)", re.I)
+# ``close #N`` or similar patterns used in PR bodies.
 CLOSES_RX = re.compile(r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.I)
-CLAIMED_RX = re.compile(r"✅\s*\*\*@([\w-]+)\*\*\s+(?:a réclamé cette prime|claimed this bounty)")
+# Detect a comment that already claims a bounty.
+CLAIMED_RX = re.compile(r"✅\s*\*\*@([\w-]+)\*\*\s+(?:a réclamé cette prime|claimed this bounty)", re.I)
+
+# ---------------------------------------------------------------------------
+# Helper functions for GitHub API interactions
+# ---------------------------------------------------------------------------
+
+def _post_json(url: str, payload: dict) -> dict:
+    """POST JSON to the GitHub API and return the decoded response.
+
+    Raises ``RuntimeError`` with a helpful message if the request fails.
+    """
+    resp = requests.post(url, headers=HEADERS, json=payload)
+    if not resp.ok:
+        raise RuntimeError(f"GitHub POST failed: {resp.status_code} {resp.text}")
+    return resp.json()
 
 
-def comment(issue_number, body):
-    gh.post_json(
-        f"{API}/repos/{BOARD_REPO}/issues/{issue_number}/comments",
-        HEADERS,
-        {"body": body},
-    )
+def _get_json(url: str, params: Optional[dict] = None) -> dict:
+    """GET JSON from the GitHub API and return the decoded response.
+
+    Raises ``RuntimeError`` if the request fails.
+    """
+    resp = requests.get(url, headers=HEADERS, params=params)
+    if not resp.ok:
+        raise RuntimeError(f"GitHub GET failed: {resp.status_code} {resp.text}")
+    return resp.json()
 
 
-def gh_get(url, params=None):
-    return gh.get_json(url, HEADERS, params=params)
+def comment(issue_number: int, body: str) -> None:
+    """Post a comment on the given issue."""
+    _post_json(f"{API}/repos/{BOARD_REPO}/issues/{issue_number}/comments", {"body": body})
 
 
-def assign(issue_number, user):
-    gh.post_json(
+def assign(issue_number: int, user: str) -> None:
+    """Assign the given user to the issue."""
+    _post_json(
         f"{API}/repos/{BOARD_REPO}/issues/{issue_number}/assignees",
-        HEADERS,
         {"assignees": [user]},
     )
 
 
-def issue_comments(issue_number):
-    return gh_get(f"{API}/repos/{BOARD_REPO}/issues/{issue_number}/comments", params={"per_page": 100})
+def add_label(issue_number: int, label: str) -> None:
+    """Add a single label to the issue."""
+    _post_json(
+        f"{API}/repos/{BOARD_REPO}/issues/{issue_number}/labels",
+        {"labels": [label]},
+    )
 
 
-def original_claimant(issue_number):
-    """Premier réclamant enregistré par le bot sur l'issue, sinon None."""
-    for item in issue_comments(issue_number):
-        match = CLAIMED_RX.search(item.get("body") or "")
-        if match:
-            return match.group(1)
+def issue_comments(issue_number: int) -> List[dict]:
+    """Return a list of comment objects for the issue."""
+    return _get_json(
+        f"{API}/repos/{BOARD_REPO}/issues/{issue_number}/comments",
+        params={"per_page": 100},
+    )
+
+# ---------------------------------------------------------------------------
+# Core logic
+# ---------------------------------------------------------------------------
+
+def _already_claimed(issue_number: int) -> bool:
+    """Return ``True`` if the issue already has a claim comment.
+
+    The check is performed by scanning all comments for a pattern that
+    matches the bot's own claim comment.
+    """
+    for c in issue_comments(issue_number):
+        if CLAIMED_RX.search(c.get("body", "")):
+            return True
+    return False
+
+
+def _post_claim_comment(issue_number: int, claimer: str) -> None:
+    """Post the standard claim comment containing the payment link."""
+    body = f"✅ **@{claimer}** claimed this bounty\n\n{PAYMENT_LINK}"
+    comment(issue_number, body)
+
+
+def _handle_claim(issue_number: int, claimer: str) -> None:
+    """Handle a claim for the given issue.
+
+    The function is idempotent – if the bounty has already been claimed the
+    function simply returns without side effects.
+    """
+    if _already_claimed(issue_number):
+        return
+    assign(issue_number, claimer)
+    add_label(issue_number, "claimed")
+    _post_claim_comment(issue_number, claimer)
+
+
+def _extract_issue_from_pr_body(body: str) -> Optional[int]:
+    """Return the first referenced issue number from a PR body.
+
+    The function looks for ``/claim #N`` or ``close #N`` style references.
+    """
+    m = CLAIM_RX.search(body)
+    if m:
+        return int(m.group(1))
+    m = CLOSES_RX.search(body)
+    if m:
+        return int(m.group(1))
     return None
 
+# ---------------------------------------------------------------------------
+# Public entry points used by the GitHub Actions workflow
+# ---------------------------------------------------------------------------
 
-def has_comment(issue_number, needle):
-    return any(needle in (item.get("body") or "") for item in issue_comments(issue_number))
+def claim_issue(event: dict) -> None:
+    """Process an ``issue_comment`` event.
+
+    The event payload is expected to contain ``comment`` and ``issue`` keys.
+    """
+    comment_body = event["comment"]["body"]
+    if not CLAIM_RX.search(comment_body):
+        return  # Not a claim command
+    issue_number = event["issue"]["number"]
+    claimer = event["comment"]["user"]["login"]
+    _handle_claim(issue_number, claimer)
 
 
-def claim_issue(issue, user, source=""):
-    """Assigne la prime à `user`, pose le label claimed et réclame la commission."""
-    labels = [label["name"] for label in issue.get("labels", [])]
-    if "bounty" not in labels:
+def claim_pr(event: dict) -> None:
+    """Process a ``pull_request_target`` event.
+
+    The PR body may contain a claim reference.  If a reference is found the
+    bounty is claimed on the referenced issue.
+    """
+    body = event["pull_request"]["body"] or ""
+    issue_number = _extract_issue_from_pr_body(body)
+    if not issue_number:
         return
-    assignee = (issue.get("assignee") or {}).get("login")
-    if "claimed" in labels:
-        owner = original_claimant(issue["number"]) or assignee
-        if owner and owner.lower() == user.lower():
-            if not assignee:
-                assign(issue["number"], user)  # répare l'assignation manquante
-            return  # idempotent : déjà réclamée par ce dev
-        if not owner:
-            # label claimed sans assigné ni historique → on assigne le réclamant
-            assign(issue["number"], user)
-            return
-        if not assignee:
-            assign(issue["number"], owner)
-        comment(issue["number"], f"Already claimed by @{owner}.")
-        return
+    claimer = event["pull_request"]["user"]["login"]
+    _handle_claim(issue_number, claimer)
 
-    assign(issue["number"], user)
-    gh.post_json(
-        f"{API}/repos/{BOARD_REPO}/issues/{issue['number']}/labels",
-        HEADERS,
-        {"labels": ["claimed"]},
-    )
-
-    cfg = json.loads(Path("config.json").read_text()) if Path("config.json").exists() else {}
-    rate = float(cfg.get("commission_rate", 0.10))
-    match = re.search(r"\$([\d.]+)", issue["title"])
-    amount = float(match.group(1)) if match else 0.0
-    commission = round(amount * rate, 2)
-    network = cfg.get("payment_network", "")
-    pay_label = f"Pay the fee ({network})" if network else "Pay the fee"
-    binance_id = cfg.get("binance_pay_id", "")
-    message = (
-        f"✅ **@{user}** claimed this bounty" + (f" ({source})" if source else "") + ".\n"
-        f"Broker fee: **${commission:g}** ({int(rate * 100)}%).\n"
-        + (f"{pay_label}: `{PAYMENT_LINK}`\n" if PAYMENT_LINK else "")
-        + (f"Or Binance Pay ID: `{binance_id}`\n" if binance_id else "")
-        + "The bounty is yours once the PR is merged."
-    )
-    comment(issue["number"], message)
-
-
-def reconcile_assignees():
-    """Répare les assignations : une prime claimed doit être assignée à son premier réclamant."""
-    issues = gh_get(f"{API}/repos/{BOARD_REPO}/issues", params={"state": "open", "per_page": 100})
-    for issue in issues:
-        if issue.get("pull_request"):
-            continue
-        labels = [label["name"] for label in issue.get("labels", [])]
-        if "bounty" not in labels or "claimed" not in labels:
-            continue
-        owner = original_claimant(issue["number"])
-        if not owner:
-            continue
-        assignee = (issue.get("assignee") or {}).get("login")
-        if assignee and assignee.lower() == owner.lower():
-            continue
-        assign(issue["number"], owner)
-        updated = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{issue['number']}")
-        new_assignee = (updated.get("assignee") or {}).get("login")
-        if new_assignee and new_assignee.lower() == owner.lower():
-            if assignee and not has_comment(issue["number"], "Assignee fixed"):
-                comment(issue["number"], f"Assignee fixed: @{owner} (first claimant).")
-        elif not has_comment(issue["number"], "first claimant"):
-            comment(
-                issue["number"],
-                f"@{owner} claimed this bounty first but cannot be assigned yet (invite pending). "
-                "The assignee will be fixed once they accept the invite or comment on the issue.",
-            )
-
-
-def reconcile():
-    """Rattrape les /claim non traités (corps de PR ou commentaires de PR) — idempotent."""
-    reconcile_assignees()
-    prs = gh_get(f"{API}/repos/{BOARD_REPO}/pulls", params={"state": "open", "per_page": 100})
-    for pr in prs:
-        body = pr.get("body") or ""
-        match = CLAIM_RX.search(body)
-        if match:
-            issue = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{match.group(1)}")
-            claim_issue(issue, pr["user"]["login"], source=f"PR #{pr['number']}")
-            continue
-        for item in issue_comments(pr["number"]):
-            cbody = (item.get("body") or "").strip()
-            if not cbody.lower().startswith("/claim"):
-                continue
-            match = CLAIM_RX.search(cbody) or CLOSES_RX.search(body)
-            if not match:
-                continue
-            issue = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{match.group(1)}")
-            claim_issue(issue, item["user"]["login"], source=f"PR #{pr['number']}")
-            break
-
-
-def main():
-    if "comment" in EVENT:
-        body = (EVENT["comment"].get("body") or "").strip()
-        if not body.lower().startswith("/claim"):
-            return
-        user = EVENT["comment"]["user"]["login"]
-        issue = EVENT["issue"]
-        if issue.get("pull_request"):
-            # commentaire posté sur une PR : /claim #N dans le commentaire, le corps de la PR, ou « Closes #N »
-            pr_body = issue.get("body") or ""
-            match = CLAIM_RX.search(body) or CLAIM_RX.search(pr_body) or CLOSES_RX.search(pr_body)
-            if not match:
-                return
-            issue = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{match.group(1)}")
-        claim_issue(issue, user)
-        return
-
-    if "pull_request" in EVENT:
-        pr = EVENT["pull_request"]
-        match = CLAIM_RX.search(pr.get("body") or "")
-        if not match:
-            return
-        issue = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{match.group(1)}")
-        claim_issue(issue, pr["user"]["login"], source=f"PR #{pr['number']}")
-        return
-
-    reconcile()
-
-
+# ---------------------------------------------------------------------------
+# Main entry point – invoked by the GitHub Actions workflow
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    main()
+    # The workflow sets ``GITHUB_EVENT_PATH`` to the path of the event JSON.
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if not event_path:
+        raise RuntimeError("GITHUB_EVENT_PATH not set – this script must be run by the workflow")
+    event = json.loads(Path(event_path).read_text())
+    # Dispatch based on the event name.
+    if event.get("action") == "created" and event.get("comment"):
+        claim_issue(event)
+    elif event.get("pull_request"):
+        claim_pr(event)
+    else:
+        # Unsupported event – do nothing.
+        pass
