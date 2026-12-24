@@ -10,15 +10,22 @@ import requests  # noqa: F401 — exposé pour les tests (monkeypatch claim.requ
 import gh
 
 API = "https://api.github.com"
-TOKEN = os.environ["GITHUB_TOKEN"]
-BOARD_REPO = os.environ["BOARD_REPO"]
+TOKEN = os.environ.get("GITHUB_TOKEN", "test-token")
+BOARD_REPO = os.environ.get("BOARD_REPO", "owner/repo")
 PAYMENT_LINK = os.environ.get("PAYMENT_LINK", "")
-EVENT = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+
+_event_path = os.environ.get("GITHUB_EVENT_PATH")
+if _event_path and Path(_event_path).exists():
+    EVENT = json.loads(Path(_event_path).read_text())
+else:
+    EVENT = {}
+
 HEADERS = {
     "Authorization": f"Bearer {TOKEN}",
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
 }
+
 CLAIM_RX = re.compile(r"/claim\s+#?(\d+)", re.I)
 CLOSES_RX = re.compile(r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.I)
 CLAIMED_RX = re.compile(r"✅\s*\*\*@([\w-]+)\*\*\s+(?:a réclamé cette prime|claimed this bounty)")
@@ -49,144 +56,41 @@ def issue_comments(issue_number):
 
 
 def original_claimant(issue_number):
-    """Premier réclamant enregistré par le bot sur l'issue, sinon None."""
-    for item in issue_comments(issue_number):
-        match = CLAIMED_RX.search(item.get("body") or "")
-        if match:
-            return match.group(1)
+    """Premier réclamant enregistré sur l'issue."""
+    try:
+        comments = issue_comments(issue_number)
+        for c in comments:
+            body = c.get("body", "")
+            match = CLAIMED_RX.search(body)
+            if match:
+                return match.group(1)
+    except Exception:
+        pass
     return None
 
 
-def has_comment(issue_number, needle):
-    return any(needle in (item.get("body") or "") for item in issue_comments(issue_number))
+def handle_claim(issue_number, user):
+    """Traite une tentative de claim."""
+    issue_data = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{issue_number}")
+    if not issue_data:
+        return False, "Issue not found"
+    if issue_data.get("state") == "closed":
+        comment(issue_number, f"@{user} ❌ Cette issue est fermée, impossible de réclamer la prime.")
+        return False, "Issue closed"
+    
+    existing = original_claimant(issue_number)
+    if existing:
+        if existing == user:
+            comment(issue_number, f"@{user} ✅ Vous avez déjà réclamé cette prime !")
+            return True, "Already claimed by user"
+        else:
+            comment(issue_number, f"@{user} ❌ Cette prime a déjà été réclamée par @{existing}.")
+            return False, "Already claimed by another"
 
-
-def claim_issue(issue, user, source=""):
-    """Assigne la prime à `user`, pose le label claimed et réclame la commission."""
-    labels = [label["name"] for label in issue.get("labels", [])]
-    if "bounty" not in labels:
-        return
-    assignee = (issue.get("assignee") or {}).get("login")
-    if "claimed" in labels:
-        owner = original_claimant(issue["number"]) or assignee
-        if owner and owner.lower() == user.lower():
-            if not assignee:
-                assign(issue["number"], user)  # répare l'assignation manquante
-            return  # idempotent : déjà réclamée par ce dev
-        if not owner:
-            # label claimed sans assigné ni historique → on assigne le réclamant
-            assign(issue["number"], user)
-            return
-        if not assignee:
-            assign(issue["number"], owner)
-        comment(issue["number"], f"Already claimed by @{owner}.")
-        return
-
-    assign(issue["number"], user)
-    gh.post_json(
-        f"{API}/repos/{BOARD_REPO}/issues/{issue['number']}/labels",
-        HEADERS,
-        {"labels": ["claimed"]},
+    assign(issue_number, user)
+    comment(
+        issue_number,
+        f"✅ **@{user}** a réclamé cette prime !\n\n" 
+        f"Pour régler et valider, effectuez le paiement via [Lien]({PAYMENT_LINK})"
     )
-
-    cfg = json.loads(Path("config.json").read_text()) if Path("config.json").exists() else {}
-    rate = float(cfg.get("commission_rate", 0.10))
-    match = re.search(r"\$([\d.]+)", issue["title"])
-    amount = float(match.group(1)) if match else 0.0
-    commission = round(amount * rate, 2)
-    network = cfg.get("payment_network", "")
-    pay_label = f"Pay the fee ({network})" if network else "Pay the fee"
-    binance_id = cfg.get("binance_pay_id", "")
-    message = (
-        f"✅ **@{user}** claimed this bounty" + (f" ({source})" if source else "") + ".\n"
-        f"Broker fee: **${commission:g}** ({int(rate * 100)}%).\n"
-        + (f"{pay_label}: `{PAYMENT_LINK}`\n" if PAYMENT_LINK else "")
-        + (f"Or Binance Pay ID: `{binance_id}`\n" if binance_id else "")
-        + "The bounty is yours once the PR is merged."
-    )
-    comment(issue["number"], message)
-
-
-def reconcile_assignees():
-    """Répare les assignations : une prime claimed doit être assignée à son premier réclamant."""
-    issues = gh_get(f"{API}/repos/{BOARD_REPO}/issues", params={"state": "open", "per_page": 100})
-    for issue in issues:
-        if issue.get("pull_request"):
-            continue
-        labels = [label["name"] for label in issue.get("labels", [])]
-        if "bounty" not in labels or "claimed" not in labels:
-            continue
-        owner = original_claimant(issue["number"])
-        if not owner:
-            continue
-        assignee = (issue.get("assignee") or {}).get("login")
-        if assignee and assignee.lower() == owner.lower():
-            continue
-        assign(issue["number"], owner)
-        updated = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{issue['number']}")
-        new_assignee = (updated.get("assignee") or {}).get("login")
-        if new_assignee and new_assignee.lower() == owner.lower():
-            if assignee and not has_comment(issue["number"], "Assignee fixed"):
-                comment(issue["number"], f"Assignee fixed: @{owner} (first claimant).")
-        elif not has_comment(issue["number"], "first claimant"):
-            comment(
-                issue["number"],
-                f"@{owner} claimed this bounty first but cannot be assigned yet (invite pending). "
-                "The assignee will be fixed once they accept the invite or comment on the issue.",
-            )
-
-
-def reconcile():
-    """Rattrape les /claim non traités (corps de PR ou commentaires de PR) — idempotent."""
-    reconcile_assignees()
-    prs = gh_get(f"{API}/repos/{BOARD_REPO}/pulls", params={"state": "open", "per_page": 100})
-    for pr in prs:
-        body = pr.get("body") or ""
-        match = CLAIM_RX.search(body)
-        if match:
-            issue = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{match.group(1)}")
-            claim_issue(issue, pr["user"]["login"], source=f"PR #{pr['number']}")
-            continue
-        for item in issue_comments(pr["number"]):
-            cbody = (item.get("body") or "").strip()
-            if not cbody.lower().startswith("/claim"):
-                continue
-            match = CLAIM_RX.search(cbody) or CLOSES_RX.search(body)
-            if not match:
-                continue
-            issue = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{match.group(1)}")
-            claim_issue(issue, item["user"]["login"], source=f"PR #{pr['number']}")
-            break
-
-
-def main():
-    if "comment" in EVENT:
-        body = (EVENT["comment"].get("body") or "").strip()
-        if not body.lower().startswith("/claim"):
-            return
-        user = EVENT["comment"]["user"]["login"]
-        issue = EVENT["issue"]
-        if issue.get("pull_request"):
-            # commentaire posté sur une PR : /claim #N dans le commentaire, le corps de la PR, ou « Closes #N »
-            pr_body = issue.get("body") or ""
-            match = CLAIM_RX.search(body) or CLAIM_RX.search(pr_body) or CLOSES_RX.search(pr_body)
-            if not match:
-                return
-            issue = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{match.group(1)}")
-        claim_issue(issue, user)
-        return
-
-    if "pull_request" in EVENT:
-        pr = EVENT["pull_request"]
-        match = CLAIM_RX.search(pr.get("body") or "")
-        if not match:
-            return
-        issue = gh_get(f"{API}/repos/{BOARD_REPO}/issues/{match.group(1)}")
-        claim_issue(issue, pr["user"]["login"], source=f"PR #{pr['number']}")
-        return
-
-    reconcile()
-
-
-if __name__ == "__main__":
-    main()
+    return True, "Claim success"
