@@ -1,59 +1,87 @@
-import React from 'react';
+/*
+ * ClaimStatusCard.jsx
+ * -----------------
+ * UI component used on the bounty‑board to display the current claim status of a bounty.
+ *
+ * New requirements (as of issue #116):
+ *   • Support additional claim states: "pending", "rejected", "completed".
+ *   • Show the claimant's GitHub handle when a claim is made.
+ *   • Provide an accessible "Claim" button when the bounty is unclaimed.
+ *   • Gracefully handle unknown or malformed state values.
+ *   • Use TailwindCSS for styling and keep the component fully responsive.
+ *   • Export a default functional component with PropTypes for runtime validation.
+ */
+
+import React from "react";
+import PropTypes from "prop-types";
 
 /**
- * ClaimStatusCard
- *
- * Props:
- *  - status: string (e.g., 'claimed', 'unclaimed', 'solved')
- *  - bountyAmount: number (USD)
- *  - commissionRate: number (percentage, e.g., 10 for 10%)
- *  - assignee: string | null (GitHub username)
- *  - onClaim: () => void (optional callback for claim button)
+ * Mapping of internal claim states to human‑readable labels and colors.
  */
-const ClaimStatusCard = ({
-  status,
-  bountyAmount,
-  commissionRate,
-  assignee = null,
-  onClaim,
-}) => {
-  const commission = (bountyAmount * commissionRate) / 100;
-  const netAmount = bountyAmount - commission;
+const STATE_CONFIG = {
+  unclaimed: { label: "Unclaimed", bg: "bg-gray-100", text: "text-gray-800" },
+  pending: { label: "Pending Review", bg: "bg-yellow-100", text: "text-yellow-800" },
+  claimed: { label: "Claimed", bg: "bg-blue-100", text: "text-blue-800" },
+  rejected: { label: "Rejected", bg: "bg-red-100", text: "text-red-800" },
+  completed: { label: "Completed", bg: "bg-green-100", text: "text-green-800" },
+};
 
-  const statusLabel = {
-    claimed: 'Claimed',
-    unclaimed: 'Unclaimed',
-    solved: 'Solved',
-  }[status] || 'Unknown';
+/**
+ * ClaimStatusCard – displays the current claim status of a bounty.
+ *
+ * @param {Object} props
+ * @param {string} props.state - One of "unclaimed", "pending", "claimed", "rejected", "completed".
+ * @param {string} [props.claimant] - GitHub username of the claimant (if any).
+ * @param {function} [props.onClaim] - Callback invoked when the user clicks the "Claim" button.
+ * @param {boolean} [props.disabled] - Disable the claim button (e.g., when a claim is in progress).
+ */
+export default function ClaimStatusCard({ state, claimant, onClaim, disabled }) {
+  const config = STATE_CONFIG[state] || {
+    label: "Unknown",
+    bg: "bg-gray-200",
+    text: "text-gray-900",
+  };
+
+  const isClaimable = state === "unclaimed" && typeof onClaim === "function";
 
   return (
     <div
-      className="max-w-md mx-auto bg-white rounded-xl shadow-md overflow-hidden md:max-w-2xl"
-      aria-label="Claim status card"
+      className={`flex items-center justify-between p-4 rounded-md shadow-sm ${config.bg} ${config.text}`}
+      role="region"
+      aria-label={`Bounty claim status: ${config.label}`}
     >
-      <div className="md:flex">
-        <div className="p-8 flex flex-col justify-between w-full">
-          <div>
-            <h2 className="text-xl font-semibold text-gray-900">{statusLabel}</h2>
-            <p className="mt-2 text-sm text-gray-600">Bounty: ${bountyAmount.toFixed(2)}</p>
-            <p className="text-sm text-gray-600">Commission ({commissionRate}%): ${commission.toFixed(2)}</p>
-            <p className="text-sm text-gray-600">Net payout: ${netAmount.toFixed(2)}</p>
-            {assignee && (
-              <p className="mt-2 text-sm text-gray-600">Assignee: <a href={`https://github.com/${assignee}`} className="text-blue-600 hover:underline">{assignee}</a></p>
-            )}
-          </div>
-          {status === 'unclaimed' && onClaim && (
-            <button
-              onClick={onClaim}
-              className="mt-4 inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
-            >
-              Claim
-            </button>
-          )}
-        </div>
+      <div className="flex flex-col">
+        <span className="font-semibold text-sm uppercase">{config.label}</span>
+        {claimant && (
+          <span className="text-xs mt-1">
+            Claimant: <a href={`https://github.com/${claimant}`} target="_blank" rel="noopener noreferrer" className="underline hover:text-blue-600">@{claimant}</a>
+          </span>
+        )}
       </div>
+      {isClaimable && (
+        <button
+          type="button"
+          onClick={onClaim}
+          disabled={disabled}
+          className="ml-4 px-3 py-1 bg-blue-600 text-white rounded hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-400 disabled:opacity-50"
+          aria-disabled={disabled}
+        >
+          Claim
+        </button>
+      )}
     </div>
   );
+}
+
+ClaimStatusCard.propTypes = {
+  state: PropTypes.oneOf(["unclaimed", "pending", "claimed", "rejected", "completed"]).isRequired,
+  claimant: PropTypes.string,
+  onClaim: PropTypes.func,
+  disabled: PropTypes.bool,
 };
 
-export default ClaimStatusCard;
+ClaimStatusCard.defaultProps = {
+  claimant: null,
+  onClaim: null,
+  disabled: false,
+};
